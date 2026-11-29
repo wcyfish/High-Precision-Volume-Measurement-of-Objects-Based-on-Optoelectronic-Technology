@@ -174,3 +174,24 @@ def stage_plane_from_board(K, dist, R0, t0, board_thickness=0.0):
     n = R0[:, 2].copy()
     d0 = float(n @ t0) - float(board_thickness)
     return n, d0
+
+
+def write_ply(path, pts, rgb=None):
+    """写 ASCII PLY 点云。pts: (N,3) mm；rgb: (N,3) 0-255。"""
+    import os
+    pts = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
+    n = len(pts)
+    if rgb is None:
+        rgb = np.full((n, 3), 200, dtype=np.uint8)
+    rgb = np.asarray(rgb, dtype=np.uint8).reshape(-1, 3)
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    with open(path, "w", encoding="ascii", newline="\n") as f:
+        f.write("ply\nformat ascii 1.0\n")
+        f.write(f"element vertex {n}\n")
+        f.write("property float x\nproperty float y\nproperty float z\n")
+        f.write("property uchar red\nproperty uchar green\nproperty uchar blue\n")
+        f.write("end_header\n")
+        for (x, y, z), (r, g, b) in zip(pts, rgb):
+            f.write(f"{x:.3f} {y:.3f} {z:.3f} {r} {g} {b}\n")

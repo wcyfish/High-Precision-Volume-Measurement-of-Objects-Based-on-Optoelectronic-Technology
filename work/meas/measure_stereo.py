@@ -24,6 +24,7 @@ import numpy as np
 from stereo_common import (
     load_npz, make_mask, largest_contour, sweep_height, stage_homography,
     backproject_contour, polygon_area, fit_circle, plane_homography, project_stage,
+    write_ply,
 )
 
 try:
@@ -179,6 +180,8 @@ def main():
     ap.add_argument("--hmax", type=float, default=160.0)
     ap.add_argument("--step", type=float, default=0.5)
     ap.add_argument("--out", default="")
+    ap.add_argument("--cloud", default="", help="输出顶面点云 PLY")
+    ap.add_argument("--depth", default="", help="输出高度图 PNG（0.1mm 16bit + 彩色）")
     ap.add_argument("--no-undistort", action="store_true")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
@@ -210,6 +213,39 @@ def main():
         os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
         cv2.imwrite(args.out, vis)
         print("debug:", args.out)
+
+    if args.cloud or args.depth:
+        H = float(dbg["H"])
+        Hm = stage_homography(st["K1"], stage["R0"], stage["t0"], H)
+        if args.cloud:
+            pts2 = backproject_contour(dbg["cnt"], Hm)
+            top = np.column_stack([pts2, np.full(len(pts2), H)])
+            ys, xs = np.nonzero(m1)
+            k = 4
+            ys, xs = ys[::k], xs[::k]
+            pix = np.column_stack([xs, ys]).astype(np.float32).reshape(-1, 1, 2)
+            p2 = cv2.perspectiveTransform(pix, Hm).reshape(-1, 2)
+            sheet = np.column_stack([p2, np.full(len(p2), H)])
+            cloud = np.vstack([top, sheet])
+            rgb = np.vstack([np.tile([255, 60, 60], (len(top), 1)),
+                             np.tile([80, 170, 255], (len(sheet), 1))])
+            write_ply(args.cloud, cloud, rgb)
+            print(f"cloud: {args.cloud}  {len(cloud)} pts "
+                  f"(轮廓 {len(top)} + 顶面 {len(sheet)})")
+        if args.depth:
+            zmap = np.zeros(m1.shape, np.float32)
+            zmap[m1 > 0] = H
+            stem, ext = os.path.splitext(args.depth)
+            if not ext:
+                ext = ".png"
+            p16 = stem + "_16bit" + ext
+            os.makedirs(os.path.dirname(args.depth) or ".", exist_ok=True)
+            cv2.imwrite(p16, np.clip(zmap * 10.0, 0, 65535).astype(np.uint16))
+            norm = np.clip(zmap / max(H, 1e-6), 0, 1)
+            color = cv2.applyColorMap((norm * 255).astype(np.uint8), cv2.COLORMAP_JET)
+            color[m1 == 0] = (0, 0, 0)
+            cv2.imwrite(args.depth, color)
+            print(f"depth: {args.depth} (彩色)  {p16} (0.1mm uint16)  H={H:.2f}mm")
     return 0
 
 
