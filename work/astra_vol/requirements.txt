@@ -1,0 +1,5 @@
+# Astra Pro 深度测量（Python 3.12）
+# primesense 只有 sdist，pip 装不利索：见 README「primesense 安装」一节，手动拷进 site-packages
+numpy>=1.26
+opencv-python>=4.8
+primesense==2.2.0.30

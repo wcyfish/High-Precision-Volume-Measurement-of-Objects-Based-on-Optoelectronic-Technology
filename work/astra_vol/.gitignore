@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+captures/
+out/
+out_debug/
+tests/
+*.npz
+tools/fix_laser.log
