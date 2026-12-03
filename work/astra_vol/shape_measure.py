@@ -205,18 +205,33 @@ class Measurement:
 
 
 def _rect_axes(xy: np.ndarray):
+    """把点云转到“外接矩形坐标系”，并统一 x 轴沿长边。
+
+    返回 (p, center, R)，p = (xy − center)·Rᵀ。cv2.minAreaRect 给出的 w/h 与角度
+    在边界上会整体翻 90°，同一块料有时报 a=80、有时报 a=70（实测 L 形块出现过
+    a=70.52/b=80.46，真值 80/70）。公式对 a↔b 对称、体积不受影响，但现场读数会
+    让人以为量错了，所以在源头固定成 a ≥ b（外长 ≥ 外宽），并把 R 一并返回，
+    槽底定位直接用同一个 R，避免两处各算一次再对不上。
+    """
     (cx, cy), (w, h), ang = cv2.minAreaRect(xy.astype(np.float32))
+    if w < h:
+        w, h = h, w
+        ang += 90.0
     a = np.deg2rad(ang)
     R = np.array([[np.cos(a), np.sin(a)], [-np.sin(a), np.cos(a)]])
-    return (xy - np.array([cx, cy])) @ R.T, (cx, cy), ang
+    return (xy - np.array([cx, cy])) @ R.T, (cx, cy), R
 
 
-def _deficit(xy_axis: np.ndarray, res: float):
-    """在凸包内找“缺失区域”（L 缺口 / 盲槽），返回 (包围盒, 面积, 外轮廓盒)。
+def _deficit(xy_axis: np.ndarray, res: float) -> dict | None:
+    """在凸包内找“缺失区域”（L 缺口 / 盲槽），返回几何信息字典。
 
     用凸包而不是外接矩形做参照：L 形块的缺口与盲槽的槽口都会从凸包上“凹”下去，
     取凸包与该掩膜的差集里最大的一块即可。外接矩形边缘 1 像素的残环会让
     缺口和整圈边框连成一片，凸包没有这个问题。
+
+    返回 dict：box 缺失区包围盒(mm)、area 面积(mm²)、outer 外轮廓盒(mm)、
+    comp 缺失区连通域(uint8)、lo 栅格原点、res 栅格分辨率。后面定槽壁、取槽底
+    都直接基于 comp 这块区域，不再从点分布里猜边界。
     """
     mask, lo, _ = _raster(xy_axis, res)
     mask = _largest_component(mask)
@@ -230,48 +245,92 @@ def _deficit(xy_axis: np.ndarray, res: float):
     ox, oy, ow, oh = cv2.boundingRect(mask)
     outer = (ox * res + lo[0], (ox + ow) * res + lo[0],
              oy * res + lo[1], (oy + oh) * res + lo[1])
-    n, _, stats, _ = cv2.connectedComponentsWithStats(empty, 8)
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(empty, 8)
     if n <= 1:
-        return None, 0.0, outer
+        return None
     areas = stats[1:, cv2.CC_STAT_AREA]
+    area = float(areas.max()) * res * res
+    if area < 25.0:
+        return None
     i = 1 + int(np.argmax(areas))
+    comp = ((lab == i) * 255).astype(np.uint8)
+    # 栅格掩膜的圆角/台阶会在四周留下 1 像素宽的残条，它的面积可以过 25 mm²
+    # 的门槛，但厚度只有半个点距。这种“整条边”不是缺口：真实缺口/槽口至少
+    # 要有 3 个点距厚（赛题最小 20 mm）。用距离变换量内切厚度把它筛掉，
+    # 否则 84.6×0.03 mm 的残条会被判成 L 形块，u 直接读成整个外廓。
+    dt = cv2.distanceTransform(comp, cv2.DIST_L2, 5)
+    if 2.0 * float(dt.max()) < 3.0 * float(res):
+        return None
     bx, by = stats[i, cv2.CC_STAT_LEFT], stats[i, cv2.CC_STAT_TOP]
     bw, bh = stats[i, cv2.CC_STAT_WIDTH], stats[i, cv2.CC_STAT_HEIGHT]
-    box = (bx * res + lo[0], (bx + bw) * res + lo[0],
-           by * res + lo[1], (by + bh) * res + lo[1])
-    return box, float(areas.max()) * res * res, outer
+    return {"box": (bx * res + lo[0], (bx + bw) * res + lo[0],
+                    by * res + lo[1], (by + bh) * res + lo[1]),
+            "area": area, "outer": outer,
+            "comp": comp, "lo": lo, "res": float(res)}
 
 
-def _walls(vals: np.ndarray, mid: float, lo_touch: bool, hi_touch: bool,
-           ext_lo: float, ext_hi: float) -> tuple[float, float]:
-    """由条带内的点分布求缺失区的两条壁（绝对坐标）。"""
-    if lo_touch:                      # 缺口贴在低端：只有一个壁
-        return ext_lo, edge_extrap(vals, "lo")
-    if hi_touch:                      # 贴在高端
-        return edge_extrap(vals, "hi"), ext_hi
-    # 中间的空档：分别从两侧向空档逼近
-    return (edge_extrap(vals[vals < mid], "hi"),
-            edge_extrap(vals[vals > mid], "lo"))
+def _void_walls(vals: np.ndarray, v0: float, v1: float, touch_lo: bool,
+                touch_hi: bool, ext_lo: float, ext_hi: float,
+                res: float, min_pts: int = 40) -> tuple[float, float]:
+    """缺失区的两条壁（绝对坐标）。
+
+    不贴边的一侧只取“缺失区外侧”的料：先剔除落在缺失区范围内的散点
+    （槽壁、边缘飞点残留），再对剩下的料做累计外推。旧实现只按中点把点分成
+    两半，槽内散点会把壁一路拉进洞里——实测 47 mm 的槽被量成 15.8 mm，
+    槽底采样区因此缩到 22 点而报“槽底不可见”。
+
+    另外：栅格掩膜比真实边界内缩约 1 个点距，所以“贴不贴边”的判断在边界上
+    会翻（实测 L 形块的角缺口 ey1=32.54 对 eT−tol=32.68，差 0.08 mm 就由贴边
+    变成不贴边，v 从 25.38 掉到 22.65）。因此这里补一条与阈值无关的判据：
+    这一侧如果根本没有料，缺口就是开到外轮廓的，直接用外轮廓边；
+    若按缺失区框边反而会把缺口量短。
+    """
+    if touch_lo:
+        w0 = ext_lo
+    else:
+        s = vals[vals <= v0 + 0.5 * res]
+        w0 = ext_lo if s.size < min_pts else edge_extrap(s, "hi")
+    if touch_hi:
+        w1 = ext_hi
+    else:
+        s = vals[vals >= v1 - 0.5 * res]
+        w1 = ext_hi if s.size < min_pts else edge_extrap(s, "lo")
+    # 壁只能落在外轮廓之内
+    return float(max(w0, ext_lo)), float(min(w1, ext_hi))
+
+
+def _void_core(df: dict, shrink: float = 0.30) -> np.ndarray | None:
+    """缺失区连通域内缩后的“核心区”，用来取槽底。
+
+    用距离变换内缩，而不是把矩形包围盒统一缩几个毫米：槽口是斜的、或者边缘有
+    缺角时，矩形内缩会同时把真实槽底切掉。距离变换只按“离孔的边界多远”收缩，
+    任何形状都能取到一块离壁足够远的区域。
+    """
+    dt = cv2.distanceTransform(df["comp"], cv2.DIST_L2, 5)
+    m = float(dt.max())
+    if m < 2.0:
+        return None
+    return (dt > max(2.0, shrink * m)).astype(np.uint8)
 
 
 def _measure_like(xy_top, xy_obj, z_obj, shape: str, res: float) -> Measurement:
-    p, _, _ = _rect_axes(xy_top)
+    p, ctr, Rm = _rect_axes(xy_top)
     x, y = p[:, 0], p[:, 1]
     eL, eR = edge_extrap(x, "lo"), edge_extrap(x, "hi")
     eB, eT = edge_extrap(y, "lo"), edge_extrap(y, "hi")
     a, b = eR - eL, eT - eB
-    info = {"edges": (eL, eR, eB, eT), "hole_box": None,
-            "at_corner": False, "floor_z": None}
+    info = {"edges": (eL, eR, eB, eT), "hole_box": None, "at_corner": False,
+            "floor_z": None, "floor_n": 0, "floor_frac": 0.0}
 
     if shape == "box":
         return Measurement(shape=shape, dims={"a": float(a), "b": float(b)},
                            volume_formula=0.0, volume_integrated=0.0,
                            coverage=0.0, height=0.0, info=info)
 
-    hb, h_area, _ = _deficit(p, res)
-    if hb is None or h_area < 25.0:
+    df = _deficit(p, res)
+    if df is None:
         raise RuntimeError("未找到缺口或盲槽：请确认形状与摆放（缺口/槽口朝上）")
-    ex0, ex1, ey0, ey1 = hb
+    ex0, ex1, ey0, ey1 = df["box"]
     tol = max(2.5 * res, 1.5)
     xl, xh = ex0 <= eL + tol, ex1 >= eR - tol
     yl, yh = ey0 <= eB + tol, ey1 >= eT - tol
@@ -283,8 +342,8 @@ def _measure_like(xy_top, xy_obj, z_obj, shape: str, res: float) -> Measurement:
     if strip_x.sum() < 30 or strip_y.sum() < 30:
         raise RuntimeError("缺口/槽区域点太少，无法定壁")
 
-    wx0, wx1 = _walls(x[strip_x], 0.5 * (ex0 + ex1), xl, xh, eL, eR)
-    wy0, wy1 = _walls(y[strip_y], 0.5 * (ey0 + ey1), yl, yh, eB, eT)
+    wx0, wx1 = _void_walls(x[strip_x], ex0, ex1, xl, xh, eL, eR, res)
+    wy0, wy1 = _void_walls(y[strip_y], ey0, ey1, yl, yh, eB, eT, res)
     u, v = max(wx1 - wx0, 0.0), max(wy1 - wy0, 0.0)
 
     info.update(hole_box=(wx0, wx1, wy0, wy1),
@@ -293,13 +352,16 @@ def _measure_like(xy_top, xy_obj, z_obj, shape: str, res: float) -> Measurement:
         if xl or xh or yl or yh:
             raise RuntimeError("槽壁贴到外轮廓，不是封闭盲槽")
         # 用与 xy_top 相同的中心/角度变换，保证槽底与槽口对齐
-        (cx, cy), _, ang = cv2.minAreaRect(xy_top.astype(np.float32))
-        aa = np.deg2rad(ang)
-        Rm = np.array([[np.cos(aa), np.sin(aa)], [-np.sin(aa), np.cos(aa)]])
-        p_obj = (xy_obj - np.array([cx, cy])) @ Rm.T
-        px, py = p_obj[:, 0], p_obj[:, 1]
-        d = max(2.0, 1.5 * res)
-        sel = (px > wx0 + d) & (px < wx1 - d) & (py > wy0 + d) & (py < wy1 - d)
+        p_obj = (xy_obj - np.array(ctr)) @ Rm.T
+        core = _void_core(df)
+        if core is None:
+            raise RuntimeError("槽口太窄（不足 2 个点距）：请靠近或把相机正对槽口")
+        ch, cw = core.shape
+        ix = np.clip(((p_obj[:, 0] - df["lo"][0]) / res).astype(int), 0, cw - 1)
+        iy = np.clip(((p_obj[:, 1] - df["lo"][1]) / res).astype(int), 0, ch - 1)
+        sel = core[iy, ix] > 0
+        info["floor_n"] = int(sel.sum())
+        info["floor_frac"] = float(sel.sum() / max(int(core.sum()), 1))
         if sel.sum() < 30:
             raise RuntimeError("盲槽槽底不可见：请把相机正对槽口")
         info["floor_z"] = float(np.median(z_obj[sel]))
@@ -337,20 +399,55 @@ def _measure_cylinder(xy_top: np.ndarray, z_top: np.ndarray) -> Measurement:
                              "R_out": float(R_out), "R_in": float(R_in)})
 
 
-def _classify(xy_top: np.ndarray) -> str:
-    c = xy_top.mean(axis=0)
-    r = np.linalg.norm(xy_top - c, axis=1)
-    rim = r[r > np.percentile(r, 96) * 0.97]
-    if float(np.std(rim) / max(np.mean(rim), 1e-6)) < 0.035:
-        return "cylinder"
+def _contour_scores(xy_top: np.ndarray, res: float) -> dict:
+    """外轮廓的圆度指标。
 
-    res = max(0.5, _spacing(xy_top))
+    ripple = (r98 − r2)/median(r)：半径廓线随角度的起伏。圆几乎不变（≈0.03），
+    正方形被四个角推到 ≈0.41。
+    circ   = 4πA/P²：圆≈1，正方形=π/4≈0.785。
+    这两个都是几何不变量，和点云怎么分布无关。
+    """
+    mask, lo, _ = _raster(xy_top, res)
+    mask = _largest_component(mask)
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not cnts:
+        raise RuntimeError("点云栅格化后没有轮廓")
+    cn = max(cnts, key=cv2.contourArea)
+    pts = cn.reshape(-1, 2).astype(np.float64) * res + lo
+    c = pts.mean(axis=0)
+    r = np.linalg.norm(pts - c, axis=1)
+    A = float(cv2.contourArea(cn)) * res * res
+    P = float(cv2.arcLength(cn, True)) * res
+    med = float(np.median(r))
+    return {"area": A, "perimeter": P,
+            "ripple": float((np.percentile(r, 98) - np.percentile(r, 2))
+                            / max(med, 1e-6)),
+            "circ": float(4 * np.pi * A / max(P * P, 1e-6))}
+
+
+def _classify(xy_top: np.ndarray, res: float) -> str:
+    """形状判定：只用外轮廓的几何不变量。
+
+    旧判据取“半径最大 4% 的点”算变异系数（<0.035 判圆柱）。在方形上这一圈
+    刚好是四个角，角与角半径本来就接近（实测 mean 50.79、std 1.70、CV 0.0334），
+    于是 82×81 mm 的方形块被判成圆柱，后续 D/d 全错。
+    现在改成：radius ripple + 圆度双指标，并显式拒绝“既不像圆也不像矩形”。
+    """
+    sc = _contour_scores(xy_top, res)
+    if sc["ripple"] < 0.12 and sc["circ"] > 0.85:
+        return "cylinder"                                  # 外形是圆
+    if sc["ripple"] < 0.28 and sc["circ"] > 0.80:
+        raise RuntimeError(
+            f"外轮廓既不像圆也不像矩形（半径波动 {sc['ripple']:.2f}，"
+            f"圆度 {sc['circ']:.2f}）：请用 --shape 指定形状")
+
     p, _, _ = _rect_axes(xy_top)
-    hb, area, outer = _deficit(p, res)
-    if hb is None or area < 25.0:
-        return "box"                     # 凸包上没有凹陷：普通矩形块
+    df = _deficit(p, res)
+    if df is None:
+        return "box"                                       # 凸包上没有凹陷
     tol = max(2.5 * res, 1.5)
-    ox0, ox1, oy0, oy1 = outer
+    ox0, ox1, oy0, oy1 = df["outer"]
+    hb = df["box"]
     touch = (hb[0] <= ox0 + tol or hb[1] >= ox1 - tol
              or hb[2] <= oy0 + tol or hb[3] >= oy1 - tol)
     return "L" if touch else "pocket"    # 缺口贴边 = L 形块，凹在中间 = 盲槽
@@ -380,13 +477,25 @@ def measure(xy: np.ndarray, z: np.ndarray, K: Intrinsics, shape: str = "auto",
     res = max(0.4, _spacing(xy_top) * res_scale)
 
     if shape == "auto":
-        shape = _classify(xy_top)
+        shape = _classify(xy_top, res)
 
     if shape == "cylinder":
         m = _measure_cylinder(xy_top, z[top])
         D, d = m.dims["D"], m.dims["d"]
         V = np.pi * h / 4.0 * (D ** 2 - d ** 2)
         m.dims["H"] = float(h)
+        # 通孔校验：孔里应当看到桌面（z≈0）。看到的是高处的面 = 盲孔，
+        # 赛题形状只有通孔，这种情况宁可报错也不要给出错误的 d。
+        c = np.asarray(m.info["center"], dtype=np.float64)
+        rin = 0.85 * max(0.5 * d, 1.0)
+        inner = np.linalg.norm(xy - c, axis=1) < rin
+        if inner.sum() > 50:
+            zf = float(np.median(z[inner]))
+            m.info["hole_floor_z"] = zf
+            if zf > zmin + 5.0:
+                raise RuntimeError(
+                    f"圆柱中心有底面（z≈{zf:.1f} mm，桌面上方）：这不是通孔，"
+                    "赛题圆柱是等径通孔，请确认目标或改用 --shape")
     elif shape == "box":
         m = _measure_like(xy_top, xy_obj, z_obj, shape, res)
         V = m.dims["a"] * m.dims["b"] * h

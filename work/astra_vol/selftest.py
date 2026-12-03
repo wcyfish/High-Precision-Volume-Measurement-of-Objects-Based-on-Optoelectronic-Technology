@@ -38,7 +38,9 @@ def render(cands, K: Intrinsics, cam_h: float = 620.0,
     rng = np.random.default_rng(seed)
     depth = depth + rng.normal(0.0, noise, depth.shape)
     depth[rng.random(depth.shape) < dropout] = 0
-    return np.clip(depth, 0, 2000).astype(np.uint16)
+    # 必须四舍五入再转 uint16：直接 astype 是向零截断，会给整张深度图加上
+    # −0.5 mm 的系统偏差，自检就变成在考验这个假偏差了。
+    return np.clip(np.rint(depth), 0, 2000).astype(np.uint16)
 
 
 def _l_block(a=80.0, b=70.0, hh=60.0, u=30.0, v=25.0):
@@ -76,13 +78,25 @@ def _pocket(a=90.0, b=75.0, hh=55.0, u=45.0, v=40.0, t=20.0):
         a * b * hh - u * v * t
 
 
+def _box(a=84.6, b=64.4, hh=50.0):
+    """矩形块。尺寸刻意不取整：像素中心恰好落在边界上时（取整尺寸很容易
+    出现），最后一个像素列的中心离真实边界只有 0.03 mm，而外推估计给的是
+    像素足迹（中心 +0.5 像素），会稳定读出 +1.1 mm，看上去像算法偏差，
+    其实只是这一个相位的运气。84.6/64.4 让相位回到中间，误差才是无偏的。"""
+    def top(x, y):
+        return (np.abs(x) <= a / 2) & (np.abs(y) <= b / 2)
+
+    return [(hh, top)], dict(a=a, b=b, h=hh), a * b * hh
+
+
 def run_case(name: str, cands, truth_dims: dict, truth_vol: float,
              K: Intrinsics, seed: int, cam_h: float = 620.0,
              dump_dir: str | None = None) -> bool:
     raw = render(cands, K, cam_h=cam_h, noise=1.2, dropout=0.01, seed=seed)
     if dump_dir:
         os.makedirs(dump_dir, exist_ok=True)
-        slug = {"L 形块": "l_block", "圆柱": "cylinder", "盲槽块": "pocket"}.get(name, "case")
+        slug = {"L 形块": "l_block", "圆柱": "cylinder", "盲槽块": "pocket",
+                "矩形块": "box"}.get(name, "case")
         np.savez_compressed(os.path.join(dump_dir, slug + ".npz"), depth=raw)
     depth = remove_flying_pixels(raw, tol=6.0)
     pts, _ = deproject(depth, K)
@@ -122,7 +136,8 @@ def main() -> int:
                     help="把渲染的深度图另存为该目录下的 .npz，供 measure_volume.py 联调")
     args = ap.parse_args()
     K = Intrinsics()
-    cases = [("L 形块", *_l_block(), 1), ("圆柱", *_cylinder(), 2), ("盲槽块", *_pocket(), 3)]
+    cases = [("L 形块", *_l_block(), 1), ("圆柱", *_cylinder(), 2),
+             ("盲槽块", *_pocket(), 3), ("矩形块", *_box(), 4)]
     results = []
     for name, cands, dims, vol, seed in cases:
         results.append(run_case(name, cands, dims, vol, K, seed, dump_dir=args.dump))

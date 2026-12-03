@@ -109,26 +109,34 @@ def fit_plane_ransac(
 
 
 def refine_plane(pts: np.ndarray, normal: np.ndarray, d: float,
-                 thresh: float = 2.0) -> tuple[np.ndarray, float]:
-    """用全部点重新精修平面（RANSAC 只跑了抽样子集，偏移量会有亚毫米偏差）。
+                 thresh: float = 2.0, iters: int = 4) -> tuple[np.ndarray, float]:
+    """用全部点迭代精修平面（RANSAC 只跑了抽样子集，初值可能有倾斜/亚毫米偏差）。
 
     返回 (单位法向, d)，满足 z = n·p + d，桌面点 z≈0。
+
+    每一轮：用 ±thresh 的对称内点带重算法向（SVD）与偏移（内点均值），再以新平面
+    重新选带。必须迭代——RANSAC 初值只要倾斜 0.001 rad，单次拟合剩下的带就不再
+    居中，同一次采集在“全点 RANSAC”与“抽样子集 RANSAC”两条路径上会差 1 mm
+    （实测 h=56.01 vs 55.01，真值 55.00）。迭代到带居中后结果与初值无关。
+
+    偏移用内点**均值**而不是直方图众数：深度图是 1 mm 量化，桌面点的直方图是
+    梳齿状，众数会落到任意一根齿上（差 1 mm）；±thresh 的带是对称的，均值无偏。
     """
-    h = pts @ normal
-    inl = np.abs(h + d) < thresh
-    if inl.sum() < 1000:
-        return normal, float(d)
-    P = pts[inl]
-    c = P.mean(axis=0)
-    _, _, vt = np.linalg.svd(P - c, full_matrices=False)
-    n = vt[-1] / np.linalg.norm(vt[-1])
-    if float(n @ normal) < 0:      # 保持与 RANSAC 结果同向（指向上方）
-        n = -n
-    dd = -float(n @ c)
-    if dd < 0:
-        n, dd = -n, -dd
-    hh = pts[inl] @ n
-    dd = -float(np.median(hh))
+    n = np.asarray(normal, np.float64)
+    n = n / max(float(np.linalg.norm(n)), 1e-12)
+    dd = float(d)
+    for _ in range(max(1, iters)):
+        inl = np.abs(pts @ n + dd) < thresh
+        if inl.sum() < 1000:
+            break
+        P = pts[inl]
+        c = P.mean(axis=0)
+        _, _, vt = np.linalg.svd(P - c, full_matrices=False)
+        n2 = vt[-1] / max(float(np.linalg.norm(vt[-1])), 1e-12)
+        if float(n2 @ n) < 0:      # 保持与上一轮同向（指向上方）
+            n2 = -n2
+        n = n2
+        dd = -float(np.mean(P @ n))
     return n, dd
 
 
